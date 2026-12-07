@@ -242,18 +242,11 @@ class sudoku {
       }
     }
     let square_fields = []
-    let colors1 = [[color("red"), color("blue"), color("green")],
-                  [color("yellow"), color("magenta"), color("cyan")],
-                  [color("white"), color("purple"), color("orange")]];
     let colors = []
     for ( let r = 0; r < this.base; r ++) {
-      let col_row = [] 
+      let col_row = []
       for ( let c = 0; c < this.base; c ++) {
-        if ( (r < colors1.length) && (c < colors1[r].length) ) {
-          col_row.push(colors1[r][c])
-        } else {
-          col_row.push(color(rng() * 255, rng() * 255, rng() * 255))
-        }
+        col_row.push(regionColor(r * this.base + c))
       }
       colors.push(col_row)
     }
@@ -581,17 +574,17 @@ class sudoku {
         if (cell.value != 0 || cell.wrong != 0) {
           // big number: black = clue, blue = your entry, red = wrong entry
           if (cell.wrong != 0) {
-            fill(220, 0, 0)
+            fill(WRONG_COLOR)
           } else if (cell.given) {
-            fill("black")
+            fill(CLUE_COLOR)
           } else {
-            fill(0, 70, 200)
+            fill(ENTRY_COLOR)
           }
           textSize(f_size)
           text(String(cell.wrong != 0 ? cell.wrong : cell.value), x, y )
         } else {
           // empty: small light numbers you can click
-          fill(150)
+          fill(CAND_COLOR)
           let cd_w = this.cell_w / this.base
           textSize(f_size/this.base)
           for (let pv of this.shownCandidates(cell)) {
@@ -603,21 +596,44 @@ class sudoku {
       }
     }
 
-    // lines afterwards
-    stroke("black")
-    if(!this.jigsaw) {
-      for (let l = 1 ; l < this.base; l++){
-        let x = this.base_w * l
-        strokeWeight(5)
-        line(0, x, size, x);
-        line(x, 0, x, size);
-      }
-    }
+    // lines afterwards: thin cell grid first, then the bold ones on top
+    stroke(160)
+    strokeWeight(1)
     for (let l = 1 ; l < this.depth; l++){
       let x = this.cell_w * l
-      strokeWeight(1)
       line(0, x, size, x);
       line(x, 0, x, size);
+    }
+    strokeCap(ROUND)
+    // nrc windows: colored outline
+    stroke(NRC_EDGE_COLOR)
+    strokeWeight(Math.max(2, this.cell_w * 0.05))
+    this.drawEdges((a, b) => a.fields["nrc"] == b.fields["nrc"], a => "nrc" in a.fields)
+    // box edges (also the jigsaw shapes): bold black, and the outer border
+    stroke(20)
+    strokeWeight(Math.max(3, this.cell_w * 0.06))
+    this.drawEdges((a, b) => a.fields["square"] == b.fields["square"], a => true)
+  }
+
+  // draw a line on every cell edge where same(cell, neighbour) is false.
+  //   inside(cell): does the cell belong to a region at all (edges of the grid
+  //   are only drawn for such cells)
+  drawEdges(same, inside) {
+    let w = this.cell_w
+    for (let r = 0; r < this.depth; r++) {
+      for (let c = 0; c < this.depth; c++) {
+        let cell = this.cells[r][c]
+        // r is on the x axis, c on the y axis (as in draw)
+        let right = r + 1 < this.depth ? this.cells[r + 1][c] : null
+        let below = c + 1 < this.depth ? this.cells[r][c + 1] : null
+        let left = r > 0 ? this.cells[r - 1][c] : null
+        let above = c > 0 ? this.cells[r][c - 1] : null
+        if (!inside(cell)) continue
+        if (right == null || !same(cell, right)) line((r + 1) * w, c * w, (r + 1) * w, (c + 1) * w)
+        if (below == null || !same(cell, below)) line(r * w, (c + 1) * w, (r + 1) * w, (c + 1) * w)
+        if (left == null || !same(cell, left)) line(r * w, c * w, r * w, (c + 1) * w)
+        if (above == null || !same(cell, above)) line(r * w, c * w, (r + 1) * w, c * w)
+      }
     }
   }
 
@@ -773,11 +789,13 @@ class Cell {
   }
 
   color() {
-    let kleur = color(this.fields["square"].color)
+    let kleur = this.fields["square"].color
     if ("nrc" in this.fields) {
-      kleur = color("grey")
+      // nrc window: box color mixed with a grey-lavender, clearly different
+      // from the box but still light enough for the numbers
+      kleur = kleur.map((v, i) => (v + NRC_TINT[i]) / 2)
     }
-    return kleur
+    return color(kleur[0], kleur[1], kleur[2])
   }
 
   //-----------
@@ -800,6 +818,34 @@ class Cell {
 }
 
 //============================================================
+// colors for the text (on the light region colors below)
+const CLUE_COLOR = [34, 34, 34]       // clue: near black
+const ENTRY_COLOR = [10, 70, 175]     // your right entry: deep blue
+const WRONG_COLOR = [185, 20, 20]     // your wrong entry: red
+const CAND_COLOR = [95, 95, 95]    // small candidate numbers: grey
+const NRC_TINT = [170, 165, 195]      // mixed into the box color of nrc cells
+const NRC_EDGE_COLOR = [110, 40, 150] // outline of the nrc windows: purple
+
+// soft pastel color for region i: hues spread by the golden ratio, so
+// neighbouring boxes differ, all light enough for dark text. Returns [r, g, b].
+function regionColor(i) {
+  let h = (i * 0.618034 + 0.1) % 1
+  return hslToRgb(h, 0.55, 0.88)
+}
+
+function hslToRgb(h, s, l) {
+  let q = l < 0.5 ? l * (1 + s) : l + s - l * s
+  let p = 2 * l - q
+  function hue(t) {
+    t = (t + 1) % 1
+    if (t < 1 / 6) return p + (q - p) * 6 * t
+    if (t < 1 / 2) return q
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
+    return p
+  }
+  return [hue(h + 1 / 3) * 255, hue(h) * 255, hue(h - 1 / 3) * 255]
+}
+
 // number of set bits (candidates) in a mask
 function bitCount(x) {
   x = x - ((x >>> 1) & 0x55555555)
