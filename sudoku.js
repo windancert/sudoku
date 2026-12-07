@@ -6,59 +6,173 @@ settings.nrc = false
 settings.jigsaw = false; 
 
 settings.show_possiblilites = true
+settings.status = "idle"
+settings.seed = 1
+
+// seeded random generator (mulberry32): all randomness goes through rng(),
+// so the same seed always gives the same puzzle
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0
+    let t = Math.imul(a ^ a >>> 15, 1 | a)
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t
+    return ((t ^ t >>> 14) >>> 0) / 4294967296
+  }
+}
+let rng = mulberry32(settings.seed)
+let seed_ctrl   // dat.GUI controller of the seed field
+
+// solver yields control back to the browser every this many iterations
+const YIELD_EVERY = 200
+// time slice (ms) the solver may run before letting the browser draw
+const SLICE_MS = 25
+// jigsaw layouts can be unsolvable (or take ages): give up on a layout after this
+// many iterations and try a fresh layout. Search time is heavy-tailed, so restarting
+// with a modest limit is much faster on average than waiting long on one layout.
+// (most solvable 9x9 layouts need < 200 iterations with the propagating solver)
+const JIGSAW_ITERATION_LIMIT = { 2: 500, 3: 2000, 4: 20000 }
+const JIGSAW_MAX_LAYOUTS = 50
 
 //============================================================
 function setup() {
 
   createCanvas(windowHeight, windowHeight);
-  
-  frameRate(1);
+
+  frameRate(10);
 
 
   my_sudoku = new sudoku(settings.base, settings.nrc )
-  
 
-  this.gui = new dat.GUI();
+
+  this.gui = new dat.GUI({ width: 400 });
   this.gui.add(settings, "base", [2, 3, 4])
   this.gui.add(settings, "nrc")
   this.gui.add(settings, "jigsaw")
   this.gui.add(this, "create")
+  // no .listen(): dat.GUI would overwrite a number box every frame, even while typing
+  seed_ctrl = this.gui.add(settings, "seed").step(1)
+  this.gui.add(this, "create_from_seed")
   this.gui.add(this, "solve")
-  let gui_inp = this.gui.addFolder('special')
-  this.sudoku_str = "4.....8.5.3..........7......2.....6.....8.4......1.......6.3.7.5..2.....1.4......"
-  gui_inp.add(this, "set_input_sudoku")
-  gui_inp.add(this, "sudoku_str")
-  gui_inp.add(settings, "show_possiblilites")
-  
+  this.gui.add(this, "stop")
+  // status uses the full row width (no label) so the whole text fits
+  let status_ctrl = this.gui.add(settings, "status").name("").listen()
+  status_ctrl.domElement.previousElementSibling.style.display = "none"
+  status_ctrl.domElement.style.width = "100%"
+  this.gui.add(settings, "show_possiblilites")
+
 
 }
 
+//============================================================
+// async task runner: runs a generator in time slices so the UI stays responsive
+let task = null
+let task_phase = ""
+
+function runTask(gen) {
+  stopTask(false)
+  const t = { gen: gen, start: Date.now() }
+  task = t
+  function step() {
+    if (task !== t) return // stopped or replaced
+    const deadline = performance.now() + SLICE_MS
+    try {
+      while (performance.now() < deadline) {
+        if (t.gen.next().done) {
+          task = null
+          return
+        }
+      }
+    } catch (e) {
+      task = null
+      settings.status = "error: " + e.message
+      throw e
+    }
+    let progress = my_sudoku.progress ? " " + my_sudoku.progress : ""
+    settings.status = task_phase + progress + " | " + my_sudoku.iteration_counter + " it, " +
+                      ((Date.now() - t.start) / 1000).toFixed(1) + "s"
+    setTimeout(step, 0)
+  }
+  setTimeout(step, 0)
+}
+
+function stopTask(report) {
+  if (task) {
+    const t = task
+    task = null
+    t.gen.return() // runs finally-blocks (swipe restores the cell under test)
+    if (report) settings.status = "stopped: " + settings.status
+  }
+}
+
+function stop() {
+  stopTask(true)
+}
+
+// create a new puzzle with a fresh random seed (shown in the seed field)
 function create() {
-  let iterations
+  settings.seed = Math.floor(Math.random() * 1000000)
+  seed_ctrl.updateDisplay()
+  runTask(createTask())
+}
+
+// create the puzzle for the seed in the seed field: same seed + same settings
+// (base, nrc, jigsaw) gives the same puzzle
+function create_from_seed() {
+  runTask(createTask())
+}
+
+function* createTask() {
+  rng = mulberry32(settings.seed)
   let start = Date.now()
-  my_sudoku = new sudoku(parseInt(settings.base), settings.nrc, settings.jigsaw )
-  iterations = my_sudoku.solve();
-  console.log ( " creation " + iterations)
+  let base = parseInt(settings.base)
+  let max_layouts = settings.jigsaw ? JIGSAW_MAX_LAYOUTS : 1
+  let solved = false
+  for (let attempt = 1; attempt <= max_layouts && !solved; attempt++) {
+    my_sudoku = new sudoku(base, settings.nrc, settings.jigsaw)
+    task_phase = settings.jigsaw ? "filling (jigsaw layout " + attempt + ")" : "filling"
+    let limit = settings.jigsaw ? JIGSAW_ITERATION_LIMIT[base] : 0
+    let found = yield* my_sudoku.solve(limit)
+    solved = (found > 0)
+    if (!solved) {
+      console.log("layout " + attempt + ": " + (my_sudoku.aborted ?
+        "gave up after " + my_sudoku.iteration_counter + " iterations" : "no solution exists"))
+    }
+  }
+  if (!solved) {
+    settings.status = settings.jigsaw ?
+      "failed: no solvable jigsaw layout found in " + max_layouts + " tries" :
+      "failed: no solution exists"
+    return
+  }
+  console.log(" creation " + my_sudoku.iteration_counter)
   my_sudoku.consoleLog()
-  iterations = my_sudoku.swipe();
-  let end = Date.now()
-  console.log( " swiped " + iterations + " d_time " + (end - start)/1000 + " it_time: " + iterations/(end - start))
+  my_sudoku.storeSolution()
+
+  task_phase = "removing clues"
+  yield* my_sudoku.swipe()
+  let secs = (Date.now() - start) / 1000
+  let clues = my_sudoku.cells_all.filter(c => c.value != 0).length
+  console.log(" swiped " + my_sudoku.iteration_counter + " d_time " + secs)
   my_sudoku.consoleLog()
   my_sudoku.consoleLog2()
-
-
+  my_sudoku.progress = ""
+  settings.status = "done: seed " + settings.seed + ", " + clues + " clues in " + secs.toFixed(1) + "s"
 }
 
-function set_input_sudoku() {
-  console.log("set input sudoku")
-  my_sudoku = new sudoku(3, false)
-  my_sudoku.setSudokuStr(this.sudoku_str)
-  // my_sudoku.solve();
+function solve() {
+  runTask(solveTask())
 }
 
-function solve(){
+function* solveTask() {
   console.log("solving")
-  my_sudoku.solve();
+  let start = Date.now()
+  task_phase = "solving"
+  my_sudoku.progress = ""
+  let found = yield* my_sudoku.solve()
+  let secs = ((Date.now() - start) / 1000).toFixed(1)
+  settings.status = found > 0 ?
+    "solved in " + my_sudoku.iteration_counter + " it, " + secs + "s" :
+    "no solution exists"
 }
 
 //============================================================
@@ -73,8 +187,14 @@ function draw() {
 
 }
 
-function mousePressed() {
-  my_sudoku.click(mouseX, mouseY)
+function mousePressed(event) {
+  // ignore clicks on the dat.GUI panel (it floats over the canvas)
+  if (event && event.target && event.target.tagName !== "CANVAS") return
+  // no playing while the solver is busy with the board
+  if (task) return
+  if (my_sudoku.click(mouseX, mouseY) && my_sudoku.isComplete()) {
+    settings.status = "solved, well done!"
+  }
 }
 
 
@@ -90,6 +210,10 @@ class sudoku {
     this.depth = base*base;
     this.cell_cnt = this.depth*this.depth;
     this.jigsaw = jigsaw
+    this.iteration_counter = 0
+    this.max_iterations = 0
+    this.aborted = false
+    this.progress = ""
 
     // create all cells
     this.cells = new Array(this.depth)
@@ -128,7 +252,7 @@ class sudoku {
         if ( (r < colors1.length) && (c < colors1[r].length) ) {
           col_row.push(colors1[r][c])
         } else {
-          col_row.push(color(random(255), random(255), random(255)))
+          col_row.push(color(rng() * 255, rng() * 255, rng() * 255))
         }
       }
       colors.push(col_row)
@@ -161,8 +285,8 @@ class sudoku {
                     let r = fr + (a*(this.base+1)+1);
                     let c = fc + (b*(this.base+1)+1);
                     
-                    field[fr*this.base + fc] = this.cells[r][c];
-                    this.cells[r][c].addField(field, color(180,190,180));
+                    field.addCell(this.cells[r][c]);
+                    this.cells[r][c].addField(field);
 
                 }
               }
@@ -173,10 +297,11 @@ class sudoku {
     if (jigsaw) {
       console.log("jigsaw")
       for (let i = 0 ; i < 100; i ++) {
-        let r =  Math.floor(random(0, this.depth))
-        let c =  Math.floor(random(0, this.depth))
+        let r =  Math.floor(rng() * this.depth)
+        let c =  Math.floor(rng() * this.depth)
         let cell_a = this.cells[r][c];
-        for (let cell_c of this.cells_all) {
+        // try swap partners in random order, so the layout is not biased to the top-left
+        for (let cell_c of arrayShuffle(this.cells_all.slice())) {
           if (cell_a != cell_c) {
             if (cell_a.fields["square"] != cell_c.fields["square"]) {
               this.swapField ( cell_a, cell_c)
@@ -196,107 +321,242 @@ class sudoku {
 
   }
 
-  // overall solver
-  solve() {
-    this.iteration_counter = 0
-    let unfilled_cells = []
-    //arrayShuffle(this.cells_all)
-    for (let cell of this.cells_all){
-      if (cell.value == 0) {
-        unfilled_cells.push(cell)
+  // ---------------------------------------------------------------
+  // Solver. Works on candidate bitmasks (bit v-1 set = value v still possible),
+  // one Int32Array entry per cell (cells_all index). Every assignment is
+  // propagated with two rules:
+  //   naked single : a cell with one candidate left -> remove it from its peers
+  //   hidden single: a value with one place left in a field -> put it there
+  // Only when propagation is stuck does the search guess (cell with fewest
+  // candidates, values in seeded-random order). All generators: drive them with
+  // runTask, or yield* from another task.
+
+  // collect the fields (rows, columns, squares / jigsaw shapes, nrc) as index lists.
+  // Call before solving: jigsaw shapes are only known after construction.
+  buildUnits() {
+    let fields = new Set()
+    for (let cell of this.cells_all) {
+      for (let field of Object.values(cell.fields)) fields.add(field)
+    }
+    this.units = []
+    this.cell_units = this.cells_all.map(() => [])
+    let peer_sets = this.cells_all.map(() => new Set())
+    for (let field of fields) {
+      let u = this.units.length
+      let idx = [...field.cells].map(cell => cell.index)
+      this.units.push(idx)
+      for (let i of idx) {
+        this.cell_units[i].push(u)
+        for (let j of idx) if (j != i) peer_sets[i].add(j)
       }
     }
-    this.solve_cells(unfilled_cells, 0, 1)
-    return this.iteration_counter
-
-  }
-  
-  swipe() {
-    this.iteration_counter = 0
-    // let's check all cells if we can set them empty
-    let unfilled_cells_final = []
-    let swipe_cells = this.cells_all
-    arrayShuffle(swipe_cells) //<-- this makes things really hard....
-    for (let cell of swipe_cells){
-      let unfilled_cells = []
-      for (let unfilled_cell of unfilled_cells_final) {
-        unfilled_cell.clear()
-        unfilled_cells.push(unfilled_cell)
-      }
-
-      let cell_value_backup = cell.value
-      cell.value = 0
-      
-      unfilled_cells.push(cell)
-      unfilled_cells.sort(function(a,b) {return a.compare(b)})
-      let no_sol = this.solve_cells(unfilled_cells, 0, 2)
-      if (no_sol == 2) {
-        cell.value = cell_value_backup
-      } else {
-        unfilled_cells_final.push(cell)
-      }
-    }
-
-    for (let unfilled_cell of unfilled_cells_final) {
-      unfilled_cell.clear()
-    }
-
-    return this.iteration_counter
+    this.peers = peer_sets.map(s => [...s])
+    this.full_mask = (1 << this.depth) - 1
   }
 
- 
-  // recursive solver
-  //   returns number of solutions found
-  solve_cells(unfilled_cells, no_solutions_found, no_solutions_to_find) {
+  // candidates for the current cell values, propagated; null if contradictory
+  initialCandidates() {
+    let cand = new Int32Array(this.cell_cnt).fill(this.full_mask)
+    for (let cell of this.cells_all) {
+      if (cell.value != 0 && !this.assign(cand, cell.index, 1 << (cell.value - 1))) {
+        return null
+      }
+    }
+    return cand
+  }
+
+  // make bit the only candidate of cell i; false on contradiction
+  assign(cand, i, bit) {
+    let other = cand[i] & ~bit
+    while (other) {
+      let b = other & -other
+      other ^= b
+      if (!this.eliminate(cand, i, b)) return false
+    }
+    return true
+  }
+
+  // remove candidate bit from cell i and propagate; false on contradiction
+  eliminate(cand, i, bit) {
+    if (!(cand[i] & bit)) return true
+    cand[i] &= ~bit
+    let left = cand[i]
+    if (left == 0) return false
+    // naked single: the remaining value can not be in any peer
+    if ((left & (left - 1)) == 0) {
+      for (let p of this.peers[i]) {
+        if (!this.eliminate(cand, p, left)) return false
+      }
+    }
+    // hidden single: in each field of i, where can bit still go?
+    for (let u of this.cell_units[i]) {
+      let count = 0, place = -1
+      for (let j of this.units[u]) {
+        if (cand[j] & bit) {
+          count++
+          place = j
+          if (count > 1) break
+        }
+      }
+      if (count == 0) return false
+      if (count == 1 && !this.assign(cand, place, bit)) return false
+    }
+    return true
+  }
+
+  // backtracking search with propagation.
+  //   returns number of solutions found (stops at to_find); the first one is
+  //   stored in this.found_solution
+  *search(cand, found, to_find) {
     this.iteration_counter += 1
-
-    // check if there are still empty cells, otherwise we are done.
-    if (unfilled_cells.length == 0) {
-      no_solutions_found ++
-    } else {
-      // get next cell,
-      let shortest = this.depth + 1;
-      let next_cell_index
-      for (let unfilled_cell_index in unfilled_cells) {
-        let unfilled_cell_pos_vals = unfilled_cells[unfilled_cell_index].getPossibleValues().length
-        if (unfilled_cell_pos_vals < shortest ) {
-          shortest = unfilled_cell_pos_vals
-          next_cell_index = unfilled_cell_index
-        }
-      }
-      let next_cell = unfilled_cells.splice(next_cell_index,1)[0]
-      //let next_cell = unfilled_cells.pop()
-      
-      // itterate through solutions.
-      let possible_values = next_cell.getPossibleValues()
-      arrayShuffle(possible_values)
-      for (let possible_value of possible_values) {
-        next_cell.fillPossibleValue(possible_value)
-        no_solutions_found = this.solve_cells(unfilled_cells, no_solutions_found, no_solutions_to_find)
-
-        if (no_solutions_found == no_solutions_to_find) {
-          break;
-        }
-      }
-      if ( no_solutions_found < no_solutions_to_find) {
-        next_cell.clear()
-        unfilled_cells.push(next_cell)
+    if (this.iteration_counter % YIELD_EVERY == 0) {
+      yield
+    }
+    if (this.max_iterations > 0 && this.iteration_counter > this.max_iterations) {
+      this.aborted = true
+      return found
+    }
+    // cell with fewest candidates (more than one)
+    let best = -1, best_count = this.depth + 1
+    for (let i = 0; i < this.cell_cnt; i++) {
+      let n = bitCount(cand[i])
+      if (n > 1 && n < best_count) {
+        best = i
+        best_count = n
+        if (n == 2) break
       }
     }
-    return no_solutions_found;
+    if (best < 0) {
+      // every cell has exactly one candidate: a solution
+      if (found == 0) this.found_solution = cand.slice()
+      return found + 1
+    }
+    let bits = []
+    for (let m = cand[best]; m; m &= m - 1) bits.push(m & -m)
+    arrayShuffle(bits)
+    for (let bit of bits) {
+      let next = cand.slice()
+      if (this.assign(next, best, bit)) {
+        found = yield* this.search(next, found, to_find)
+        if (found >= to_find || this.aborted) break
+      }
+    }
+    return found
   }
 
-  click(x,y) {
-    if ((x < this.size) && (y < this.size)) {
-      let fr = Math.floor(y / this.base_w) % this.depth
-      let fc = Math.floor(x / this.base_w) % this.depth
-      let cr = Math.floor(y / this.cell_w) % this.depth
-      let cc = Math.floor(x / this.cell_w) % this.depth
-      console.log("f r c  " + String(fr) + " " + String(fc))
-      console.log("c r c  " + String(cr) + " " + String(cc))
-  
-     
+  // number of solutions for the current cell values, counting up to to_find
+  *countSolutions(to_find) {
+    this.found_solution = null
+    let cand = this.initialCandidates()
+    if (cand == null) return 0
+    return yield* this.search(cand, 0, to_find)
+  }
+
+  // overall solver: fills the empty cells with a solution.
+  //   max_iterations: give up after this many iterations (0 = no limit), sets this.aborted
+  //   returns number of solutions found (0 or 1)
+  *solve(max_iterations = 0) {
+    this.iteration_counter = 0
+    this.max_iterations = max_iterations
+    this.aborted = false
+    this.buildUnits()
+    let found = yield* this.countSolutions(1)
+    if (found > 0) {
+      for (let cell of this.cells_all) {
+        if (cell.value == 0) {
+          cell.fillPossibleValue(32 - Math.clz32(this.found_solution[cell.index]))
+        }
+      }
     }
+    return found
+  }
+
+  // remove clues (from a filled grid) as long as the solution stays unique
+  *swipe() {
+    this.iteration_counter = 0
+    this.max_iterations = 0
+    this.aborted = false
+    this.buildUnits()
+    // shuffle a copy: cells_all keeps its row-by-row index order
+    let swipe_cells = arrayShuffle(this.cells_all.slice())
+    let cell = null
+    let cell_value_backup = 0
+    try {
+      for (let i = 0; i < swipe_cells.length; i++) {
+        this.progress = (i + 1) + "/" + swipe_cells.length
+        cell = swipe_cells[i]
+        cell_value_backup = cell.value
+        cell.value = 0
+        if ((yield* this.countSolutions(2)) != 1) {
+          cell.value = cell_value_backup   // needed: without it there are more solutions
+        }
+        cell = null
+        yield
+      }
+    } finally {
+      // also runs when stopped: restore the cell under test, so a stopped
+      // swipe leaves a valid (non-minimal) puzzle
+      if (cell != null) {
+        cell.value = cell_value_backup
+      }
+      this.markGiven()
+    }
+
+    return this.iteration_counter
+  }
+  // remember the full grid as the solution (call when all cells are filled)
+  storeSolution() {
+    for (let cell of this.cells_all) {
+      cell.solution = cell.value
+    }
+  }
+
+  // the currently filled cells are the puzzle's clues
+  markGiven() {
+    for (let cell of this.cells_all) {
+      cell.given = (cell.value != 0)
+    }
+  }
+
+  isComplete() {
+    return this.cells_all.every(cell => cell.value != 0)
+  }
+
+  // the small candidate numbers shown in an empty cell
+  shownCandidates(cell) {
+    if (settings.show_possiblilites) {
+      return cell.getPossibleValues()
+    }
+    let all = []
+    for (let v = 1; v <= this.depth; v++) all.push(v)
+    return all
+  }
+
+  // play: click a small number to fill it in; click your own (or red) entry to clear it.
+  //   returns true if the board changed
+  click(x,y) {
+    if (!this.cell_w || x < 0 || y < 0 || x >= this.size || y >= this.size) return false
+    // draw() puts r on the x axis and c on the y axis
+    let r = Math.floor(x / this.cell_w)
+    let c = Math.floor(y / this.cell_w)
+    let cell = this.cells[r][c]
+    if (cell.given) return false
+    if (cell.value != 0 || cell.wrong != 0) {
+      cell.clear()
+      return true
+    }
+    // which small number was clicked (same layout as in draw)
+    let sub_w = this.cell_w / this.base
+    let sx = Math.min(this.base - 1, Math.floor((x - r * this.cell_w) / sub_w))
+    let sy = Math.min(this.base - 1, Math.floor((y - c * this.cell_w) / sub_w))
+    let v = sy * this.base + sx + 1
+    if (!this.shownCandidates(cell).includes(v)) return false
+    if (cell.isWrong(v)) {
+      cell.wrong = v      // shown red, but does not count as filled
+    } else {
+      cell.value = v
+    }
+    return true
   }
 
   //-----------
@@ -317,26 +577,28 @@ class sudoku {
         rect(r*this.cell_w, c*this.cell_w, this.cell_w, this.cell_w)
         let x = (r+0.5) * this.cell_w
         let y = (c+0.5) * this.cell_w
-        if (settings.show_possiblilites) {
-          if (this.cells[r][c].value != 0) {
+        let cell = this.cells[r][c]
+        if (cell.value != 0 || cell.wrong != 0) {
+          // big number: black = clue, blue = your entry, red = wrong entry
+          if (cell.wrong != 0) {
+            fill(220, 0, 0)
+          } else if (cell.given) {
             fill("black")
-            textSize(f_size)
-            text(this.cells[r][c].toString(), x, y )
           } else {
-            fill(200)
-            let cd_w = this.cell_w / this.base
-            let cd_h = this.cell_w / this.base
-            let pvs = this.cells[r][c].getPossibleValues()
-            textSize(f_size/this.base)
-            for (let pv of pvs) {
-              let cd_x = r*this.cell_w + ((pv-1)%this.base + 0.5)*cd_h
-              let cd_y = c*this.cell_w + (Math.floor((pv-1)/this.base) + 0.5)*cd_w
-              text(String(pv), cd_x, cd_y )
-            } 
+            fill(0, 70, 200)
           }
+          textSize(f_size)
+          text(String(cell.wrong != 0 ? cell.wrong : cell.value), x, y )
         } else {
-          fill("black")
-          text(this.cells[r][c].toString(), x, y )
+          // empty: small light numbers you can click
+          fill(150)
+          let cd_w = this.cell_w / this.base
+          textSize(f_size/this.base)
+          for (let pv of this.shownCandidates(cell)) {
+            let cd_x = r*this.cell_w + ((pv-1)%this.base + 0.5)*cd_w
+            let cd_y = c*this.cell_w + (Math.floor((pv-1)/this.base) + 0.5)*cd_w
+            text(String(pv), cd_x, cd_y )
+          }
         }
       }
     }
@@ -356,19 +618,6 @@ class sudoku {
       strokeWeight(1)
       line(0, x, size, x);
       line(x, 0, x, size);
-    }
-  }
-
-  setSudokuStr(sudo_str) {
-    // exampl : 4.....8.5.3..........7......2.....6.....8.4......1.......6.3.7.5..2.....1.4......
-    // http://magictour.free.fr/top95
-    for (let i = 0; i < this.cell_cnt; i++) {
-      let v = sudo_str.charAt(i)
-      if (v == '.') {
-        this.cells_all[i].clear()
-      } else {
-        this.cells_all[i].fillPossibleValue(v);
-      }
     }
   }
 
@@ -463,7 +712,20 @@ class Cell {
     this.depth = depth;
     this.r = r;
     this.c = c;
+    this.index = r * depth + c   // position in sudoku.cells_all
     this.fields = {}
+    this.given = false   // clue of the puzzle, can not be changed by clicking
+    this.solution = 0    // value in the solution, 0 = unknown
+    this.wrong = 0       // wrong value entered by the player (shown red)
+  }
+
+  // is v a wrong entry for this cell? Uses the solution when known,
+  // otherwise checks for a conflict with the cell's fields.
+  isWrong(v) {
+    if (this.solution != 0) {
+      return v != this.solution
+    }
+    return !this.getPossibleValues().includes(v)
   }
 
   //-----------
@@ -474,11 +736,13 @@ class Cell {
   //-----------
   clear() {
     this.value = 0;
+    this.wrong = 0;
   }
 
   //-----------
   fillPossibleValue(v) {
     this.value = v;
+    this.wrong = 0;
   }
 
   //-----------
@@ -536,9 +800,16 @@ class Cell {
 }
 
 //============================================================
+// number of set bits (candidates) in a mask
+function bitCount(x) {
+  x = x - ((x >>> 1) & 0x55555555)
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333)
+  return (((x + (x >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24
+}
+
 function arrayShuffle(a) {
   for (let i = a.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
+      const j = Math.floor(rng() * (i + 1));
       [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
