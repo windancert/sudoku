@@ -5,7 +5,7 @@ settings.base = 2
 settings.nrc = false
 settings.jigsaw = false; 
 
-settings.show_possiblilites = true
+settings.helper = true
 settings.status = "idle"
 settings.seed = 1
 
@@ -58,7 +58,7 @@ function setup() {
   let status_ctrl = this.gui.add(settings, "status").name("").listen()
   status_ctrl.domElement.previousElementSibling.style.display = "none"
   status_ctrl.domElement.style.width = "100%"
-  this.gui.add(settings, "show_possiblilites")
+  this.gui.add(settings, "helper")
 
 
 }
@@ -517,7 +517,7 @@ class sudoku {
 
   // the small candidate numbers shown in an empty cell
   shownCandidates(cell) {
-    if (settings.show_possiblilites) {
+    if (settings.helper) {
       return cell.getPossibleValues()
     }
     let all = []
@@ -563,6 +563,8 @@ class sudoku {
     let f_size = this.cell_w/2
     textSize(f_size)
     textAlign(CENTER, CENTER);
+    // all cells filled: wrong entries are never filled in, so the board is solved
+    let solved = this.isComplete()
     for (let r = 0 ; r < this.depth; r++) {
       for ( let c = 0; c < this.depth ; c++) {
         strokeWeight(0)
@@ -578,7 +580,7 @@ class sudoku {
           } else if (cell.given) {
             fill(CLUE_COLOR)
           } else {
-            fill(ENTRY_COLOR)
+            fill(solved ? SOLVED_COLOR : ENTRY_COLOR)
           }
           textSize(f_size)
           text(String(cell.wrong != 0 ? cell.wrong : cell.value), x, y )
@@ -822,6 +824,7 @@ class Cell {
 const CLUE_COLOR = [34, 34, 34]       // clue: near black
 const ENTRY_COLOR = [10, 70, 175]     // your right entry: deep blue
 const WRONG_COLOR = [185, 20, 20]     // your wrong entry: red
+const SOLVED_COLOR = [10, 100, 40]    // your entries once the puzzle is solved: green
 const CAND_COLOR = [95, 95, 95]    // small candidate numbers: grey
 const NRC_TINT = [170, 165, 195]      // mixed into the box color of nrc cells
 const NRC_EDGE_COLOR = [110, 40, 150] // outline of the nrc windows: purple
